@@ -1,0 +1,195 @@
+Claims Cost Containment & Member Experience Analytics
+Built ETL and analytics pipeline to extract claims & member PDFs to a relational DB using Tabula,
+perform data quality and cost-containment analyses in SQL, and 
+visualize operational KPIs (claim denial rates, payment integrity, provider performance, member outreach effectiveness) in Power BI.
+
+
+Dataset & SQL schema (core tables)
+Use these tables to represent claims, members, providers, payments, denials, outreach logs.
+
+-- Members
+CREATE TABLE members (
+  member_id        VARCHAR(50) PRIMARY KEY,
+  first_name       VARCHAR(100),
+  last_name        VARCHAR(100),
+  dob              DATE,
+  gender           VARCHAR(10),
+  plan_id          VARCHAR(50),
+  enrollment_start DATE,
+  enrollment_end   DATE
+);
+
+-- Providers
+CREATE TABLE providers (
+  provider_id   VARCHAR(50) PRIMARY KEY,
+  provider_name VARCHAR(200),
+  specialty     VARCHAR(100),
+  npi           VARCHAR(50),
+  state         VARCHAR(50)
+);
+
+-- Claims (header)
+CREATE TABLE claims (
+  claim_id        VARCHAR(50) PRIMARY KEY,
+  member_id       VARCHAR(50),
+  provider_id     VARCHAR(50),
+  claim_date      DATE,
+  submission_date DATE,
+  total_charge    NUMERIC(12,2),
+  allowed_amount  NUMERIC(12,2),
+  paid_amount     NUMERIC(12,2),
+  claim_status    VARCHAR(50), -- e.g., Paid, Denied, Pending
+  diagnosis_code  VARCHAR(20),
+  procedure_code  VARCHAR(20),
+  FOREIGN KEY (member_id) REFERENCES members(member_id),
+  FOREIGN KEY (provider_id) REFERENCES providers(provider_id)
+);
+
+-- Line items (if PDF has line-level details)
+CREATE TABLE claim_lines (
+  line_id      SERIAL PRIMARY KEY,
+  claim_id     VARCHAR(50),
+  service_date DATE,
+  cpt_code     VARCHAR(20),
+  charge       NUMERIC(12,2),
+  allowed      NUMERIC(12,2),
+  paid         NUMERIC(12,2)
+);
+
+-- Denials / reasons
+CREATE TABLE denials (
+  denial_id    SERIAL PRIMARY KEY,
+  claim_id     VARCHAR(50),
+  denial_date  DATE,
+  denial_code  VARCHAR(50),
+  denial_desc  TEXT
+);
+
+-- Member outreach (case management)
+CREATE TABLE outreach_logs (
+  outreach_id   SERIAL PRIMARY KEY,
+  member_id     VARCHAR(50),
+  outreach_date DATE,
+  channel       VARCHAR(50), -- Phone, Email, SMS
+  outcome       VARCHAR(100),
+  notes         TEXT
+);
+4) ETL: Tabula → CSV → SQL (practical steps)
+Use Tabula (desktop or tabula-py) to extract tables from claims/EOB PDFs. Tabula works well for text-based PDFs (not scanned images). 
+GitHub
++1
+
+Example tabula-py extraction (Python):
+
+import tabula
+# extract all tables from a PDF to CSVs
+file = "EOB_batch.pdf"
+tabula.convert_into(file, "eobs.csv", output_format="csv", pages="all", lattice=False)
+Clean CSV (normalize headers, date formats). Example quick fixes (Python/pandas) or Power Query in Power BI.
+
+Bulk load into SQL (example for Postgres using COPY):
+
+-- from server path or psql client
+COPY claims(claim_id, member_id, provider_id, claim_date, submission_date, total_charge, allowed_amount, paid_amount, claim_status, diagnosis_code, procedure_code)
+FROM '/path/eobs_claims.csv' DELIMITER ',' CSV HEADER;
+If you cannot run COPY, use a GUI (DBeaver/SSMS) or Power BI’s dataflow to push to the DB.
+
+5) Key SQL queries & analytics (copy-paste ready)
+a) Monthly claim volume & paid amount
+
+SELECT date_trunc('month', claim_date)::date AS month,
+       COUNT(*) AS total_claims,
+       SUM(paid_amount) AS total_paid,
+       SUM(allowed_amount) AS total_allowed
+FROM claims
+GROUP BY 1
+ORDER BY 1;
+b) Top 10 providers by allowed amount (YTD)
+
+SELECT p.provider_id, p.provider_name, SUM(c.allowed_amount) AS total_allowed
+FROM claims c
+JOIN providers p ON c.provider_id = p.provider_id
+WHERE c.claim_date >= date_trunc('year', current_date)
+GROUP BY p.provider_id, p.provider_name
+ORDER BY total_allowed DESC
+LIMIT 10;
+c) Denial rate and top denial reasons
+
+-- denial rate
+SELECT (SUM(CASE WHEN claim_status='Denied' THEN 1 ELSE 0 END)::decimal / COUNT(*)) * 100 AS denial_rate_pct
+FROM claims
+WHERE claim_date >= (current_date - interval '90 days');
+
+-- top denial reasons
+SELECT d.denial_code, d.denial_desc, COUNT(*) AS count_denials
+FROM denials d
+GROUP BY d.denial_code, d.denial_desc
+ORDER BY count_denials DESC
+LIMIT 10;
+d) Average turnaround time (submission -> payment)
+
+SELECT AVG(paid_date - submission_date) AS avg_days_to_pay
+FROM (
+  SELECT claim_id, submission_date, MAX(paid_date) AS paid_date
+  FROM claim_payments -- if you track payments table; else use claim_status / paid_date
+  GROUP BY claim_id, submission_date
+) t;
+e) Member outreach effectiveness (conversion)
+
+SELECT channel,
+       COUNT(*) AS attempts,
+       SUM(CASE WHEN outcome='Successful' THEN 1 ELSE 0 END) AS successes,
+       ROUND( SUM(CASE WHEN outcome='Successful' THEN 1 ELSE 0 END)::decimal / NULLIF(COUNT(*),0) * 100,2) AS success_pct
+FROM outreach_logs
+GROUP BY channel;
+6) Power BI dashboard plan (pages & visuals)
+Page 1 — Executive KPIs
+
+KPI cards: Total Claims (30d), Paid Amount (30d), Denial Rate (30d), Avg Days to Pay
+
+Line chart: Claims & Paid Amount over last 12 months
+
+Gauge or KPI for Payment Integrity Savings (if you compute recovered overpayments)
+
+Page 2 — Claims Drilldown
+
+Slicer: Date range, Plan, State, Provider
+
+Table + conditional formatting: claim_id, member_id, provider_name, claim_status, allowed_amount, paid_amount
+
+Bar chart: top denial reasons
+
+Page 3 — Provider Performance
+
+Bar chart: Top 20 providers by allowed_amount
+
+Scatter: Avg allowed per claim vs denial rate (each point = provider)
+
+Table: provider contact, specialty, denial rate
+
+Page 4 — Member Engagement & Case Mgmt
+
+Cohort analysis: outreach success rate by cohort (e.g., chronic conditions)
+
+Funnel: Outreach → Scheduling → Visit → Claim paid
+
+Power BI tips:
+
+Use Power Query to import the Tabula CSVs directly and apply transformations (dates, numeric types).
+
+Create relationships: claims ↔ members (member_id), claims ↔ providers (provider_id), claims ↔ denials (claim_id), outreach ↔ members.
+
+Use incremental refresh for large claims datasets.
+
+Example DAX measures
+
+Total Paid = SUM(claims[paid_amount])
+
+Denial Count = CALCULATE(COUNTROWS(claims), claims[claim_status] = "Denied")
+
+Denial Rate % = DIVIDE([Denial Count], COUNTROWS(claims), 0)
+
+Avg Days to Pay = AVERAGEX(
+  FILTER(claims, NOT(ISBLANK(claims[paid_date]) ) ),
+  DATEDIFF(claims[submission_date], claims[paid_date], DAY)
+)
